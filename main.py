@@ -1507,7 +1507,14 @@ def load_template(path, expand_dns=False):
         origin_start_col,
         {
             "number": ["Número origem", "Numero origem"],
-            "host": ["Hostname/IP", "Host", "IP"],
+            "host": [
+                "Hostname/IP",
+                "IP para SSH",
+                "IP de SSH",
+                "SSH IP",
+                "Host",
+                "IP",
+            ],
             "port": ["Porta (Opcional)", "Porta", "Portas"],
         },
         {
