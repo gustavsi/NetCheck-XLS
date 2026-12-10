@@ -73,11 +73,13 @@ A primeira aba da planilha é dividida em duas tabelas lado a lado, separadas pe
 | Célula do Cabeçalho | Nome Exato da Coluna | Obrigatório | Descrição e Valores Aceitos |
 |---|---|---|---|
 | **`H7`** | `Número origem` | **Sim** | Identificador único da origem (ex.: `1`, `2`, `3`), referenciado na coluna `B` dos destinos. |
-| **`I7`** | `Hostname/IP` | **Sim** | IP ou hostname de **gerência/acesso** usado exclusivamente para abrir a conexão SSH. |
+| **`I7`** | `Hostname/IP` ou `IP para SSH` | **Sim** | IP ou hostname de **gerência/acesso** usado exclusivamente para abrir a conexão SSH. |
 | **`J7`** | `IP Real (Opcional)` | Não | IP da interface produtiva (sinalização, bilhetagem, mídia) usado em `traceroute -s <IP Real>` e exibido nos relatórios como origem real da regra de firewall. |
 | **`K7`** | `Porta (Opcional)` | Não | Porta SSH de gerência da VM de origem (padrão: `22`). |
 | **`L7`** | `Username` | **Sim** | Usuário SSH na VM de origem. |
 | **`M7`** | `Password` | Não | Segredo SSH: recomendado `env:NOME_DA_VAR` ou `keyring:servico/conta`, senha literal, ou vazio para usar chave SSH local / `ssh-agent`. |
+
+O loader também reconhece `IP de SSH` e `SSH IP` como aliases da coluna de acesso.
 
 ---
 
