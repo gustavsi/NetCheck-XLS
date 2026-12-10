@@ -7,6 +7,7 @@ import html
 import http.client
 import ipaddress
 import json
+import math
 import os
 import posixpath
 import queue
@@ -46,11 +47,6 @@ try:
     logging.getLogger("paramiko").setLevel(logging.CRITICAL)
 except ImportError:
     paramiko = None
-
-try:
-    import telnetlib
-except ImportError:
-    telnetlib = None
 
 try:
     import tftpy
@@ -146,6 +142,7 @@ PREFLIGHT_INFO = "INFO"
 POLICY_TRACE_REACHED_TCP_CONNECTED = "TRACE_REACHED_TCP_CONNECTED"
 POLICY_TRACE_REACHED_TCP_REFUSED = "TRACE_REACHED_TCP_REFUSED"
 POLICY_TRACE_REACHED_TCP_TIMEOUT = "TRACE_REACHED_TCP_TIMEOUT"
+POLICY_TRACE_REACHED_SERVICE_UNCONFIRMED = "TRACE_REACHED_SERVICE_UNCONFIRMED"
 POLICY_TRACE_REACHED_UDP_RESPONDED = "TRACE_REACHED_UDP_RESPONDED"
 POLICY_TRACE_REACHED_UDP_REFUSED = "TRACE_REACHED_UDP_REFUSED"
 POLICY_TRACE_REACHED_UDP_NO_RESPONSE = "TRACE_REACHED_UDP_NO_RESPONSE"
@@ -159,6 +156,7 @@ POLICY_VERDICTS = (
     POLICY_TRACE_REACHED_TCP_CONNECTED,
     POLICY_TRACE_REACHED_TCP_REFUSED,
     POLICY_TRACE_REACHED_TCP_TIMEOUT,
+    POLICY_TRACE_REACHED_SERVICE_UNCONFIRMED,
     POLICY_TRACE_REACHED_UDP_RESPONDED,
     POLICY_TRACE_REACHED_UDP_REFUSED,
     POLICY_TRACE_REACHED_UDP_NO_RESPONSE,
@@ -686,12 +684,12 @@ def default_composite_for_result(result):
                 "firewall_request_eligible": False,
             }
         return {
-            "policy_verdict": POLICY_NOT_APPLICABLE,
+            "policy_verdict": POLICY_TRACE_REACHED_SERVICE_UNCONFIRMED,
             "trace_result": trace_cls,
             "service_result": SERVICE_NOT_TESTED,
             "service_detail": "",
             "service_elapsed_ms": 0,
-            "firewall_request_eligible": bool(result.ok),
+            "firewall_request_eligible": False,
         }
 
     detail_lower = (result.detail or "").lower()
@@ -917,6 +915,13 @@ def compute_diagnosis(result):
                 "Falha de rota local ou bind de socket na VM de origem.",
             )
 
+    if pv == POLICY_TRACE_REACHED_SERVICE_UNCONFIRMED:
+        return build(
+            DIAG_UNKNOWN_FAILURE, "SERVICE_CHECK", ["TRACE_REACHED", svc],
+            "COMPLETED_INCONCLUSIVE", False, True,
+            "A rota chegou ao destino, mas a verificacao do servico nao foi concluida.",
+        )
+
     if pv in (POLICY_TRACE_REACHED_TCP_REFUSED, POLICY_TRACE_REACHED_UDP_REFUSED) or (
         svc in (SERVICE_TCP_REFUSED, SERVICE_UDP_REFUSED)
     ):
@@ -1062,6 +1067,10 @@ class TestResult:
             and self.trace_classification != "NOT_APPLICABLE"
         ):
             self.composite.setdefault("trace_result", self.trace_classification)
+        if self.policy_verdict == POLICY_TRACE_REACHED_SERVICE_UNCONFIRMED:
+            self.ok = False
+            self.status = "FALHA"
+            self.classification = CLASSIFICATION_UNCONFIRMED
         if self.diagnosis is None:
             self.diagnosis = compute_diagnosis(self)
 
@@ -1191,10 +1200,10 @@ def parse_port(value, default=None):
     text = normalize_text(value)
     if not text:
         return default
-    try:
-        return int(float(text))
-    except ValueError:
+    digits = text.lstrip("0") or "0"
+    if not re.fullmatch(r"[0-9]{1,5}", digits):
         return default
+    return int(digits)
 
 
 PORT_TOKEN_RE = re.compile(r"^(?:(tcp|udp)/)?(\d{1,5})(?:/(tcp|udp))?$", re.IGNORECASE)
@@ -1507,7 +1516,14 @@ def load_template(path, expand_dns=False):
         origin_start_col,
         {
             "number": ["Número origem", "Numero origem"],
-            "host": ["Hostname/IP", "Host", "IP"],
+            "host": [
+                "Hostname/IP",
+                "IP para SSH",
+                "IP de SSH",
+                "SSH IP",
+                "Host",
+                "IP",
+            ],
             "port": ["Porta (Opcional)", "Porta", "Portas"],
         },
         {
@@ -1641,6 +1657,14 @@ def test_tcp(host, port, timeout=TIMEOUT_SECONDS):
         return True, f"TCP conectado na porta {port}"
 
 
+def _udp_endpoint(host, port):
+    endpoints = socket.getaddrinfo(valid_ip(host) or host, port, socket.AF_UNSPEC, socket.SOCK_DGRAM)
+    if not endpoints:
+        raise OSError(f"Nenhum endpoint UDP encontrado para {host}")
+    family, _, _, _, address = endpoints[0]
+    return family, address
+
+
 def test_udp(host, port, timeout=TIMEOUT_SECONDS):
     """Testa conectividade UDP com semantica conservadora:
 
@@ -1650,18 +1674,12 @@ def test_udp(host, port, timeout=TIMEOUT_SECONDS):
     """
     if port is None:
         return False, "UDP precisa de uma porta"
-    family = socket.AF_INET6 if (valid_ip(host) and ipaddress.ip_address(valid_ip(host)).version == 6) else socket.AF_INET
-    try:
-        infos = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_DGRAM)
-        if infos:
-            family = infos[0][0]
-    except OSError:
-        pass
+    family, sockaddr = _udp_endpoint(host, port)
     with socket.socket(family, socket.SOCK_DGRAM) as sock:
         sock.settimeout(timeout)
-        sock.connect((host, port))
-        sock.send(b"connectivity-test")
         try:
+            sock.connect(sockaddr)
+            sock.send(b"connectivity-test")
             data = sock.recv(1024)
             return True, f"UDP_RESPONDED: UDP recebeu resposta ({len(data)} bytes)"
         except socket.timeout:
@@ -1725,17 +1743,19 @@ def test_http(host, port=None, timeout=TIMEOUT_SECONDS, use_tls=False):
 def test_ssh(host, port=None, timeout=TIMEOUT_SECONDS):
     port = port or DEFAULT_PORTS["ssh"]
     if paramiko:
-        sock = socket.create_connection((host, port), timeout=timeout)
+        sock = None
+        transport = None
         try:
+            sock = socket.create_connection((host, port), timeout=timeout)
             transport = paramiko.Transport(sock)
             transport.start_client(timeout=timeout)
             banner = transport.remote_version
             return True, f"SSH respondeu: {banner}"
         finally:
-            try:
+            if transport is not None:
                 transport.close()
-            except Exception:
-                pass
+            elif sock is not None:
+                sock.close()
     with socket.create_connection((host, port), timeout=timeout) as sock:
         sock.settimeout(timeout)
         banner = sock.recv(128).decode(errors="replace").strip()
@@ -1744,11 +1764,10 @@ def test_ssh(host, port=None, timeout=TIMEOUT_SECONDS):
 
 def test_telnet(host, port=None, timeout=TIMEOUT_SECONDS):
     port = port or DEFAULT_PORTS["telnet"]
-    if telnetlib:
-        conn = telnetlib.Telnet(host, port, timeout)
-        conn.close()
+    ok, detail = test_tcp(host, port, timeout)
+    if ok:
         return True, f"Telnet conectado na porta {port}"
-    return test_tcp(host, port, timeout)
+    return ok, detail
 
 
 def test_ftp(host, port=None, timeout=TIMEOUT_SECONDS):
@@ -1779,9 +1798,10 @@ def test_dns(host, port=None, timeout=TIMEOUT_SECONDS):
         b"\xaa\xaa\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00"
         b"\x06google\x03com\x00\x00\x01\x00\x01"
     )
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    family, sockaddr = _udp_endpoint(host, port)
+    with socket.socket(family, socket.SOCK_DGRAM) as sock:
         sock.settimeout(timeout)
-        sock.sendto(query, (host, port))
+        sock.sendto(query, sockaddr)
         data, _ = sock.recvfrom(512)
         return len(data) > 12, f"DNS respondeu {len(data)} bytes"
 
@@ -1793,9 +1813,10 @@ def test_ntp(host, port=None, timeout=TIMEOUT_SECONDS):
         return True, f"NTP offset {response.offset:.3f}s"
 
     packet = b"\x1b" + 47 * b"\0"
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+    family, sockaddr = _udp_endpoint(host, port)
+    with socket.socket(family, socket.SOCK_DGRAM) as sock:
         sock.settimeout(timeout)
-        sock.sendto(packet, (host, port))
+        sock.sendto(packet, sockaddr)
         data, _ = sock.recvfrom(48)
         if len(data) < 48:
             return False, "resposta NTP incompleta"
@@ -1933,7 +1954,13 @@ class TraceAnalyzer:
                 {
                     "hop": hop,
                     "ips": ips,
+                    # Campos legados mantidos para o relatorio HTML e consumidores
+                    # que esperam um unico IP por hop.
+                    "ip": ips[-1] if ips else None,
                     "replied": bool(ips),
+                    "rtt_ms": None,
+                    "annotation": self.reached_annotation if hop == self.reached_hop else None,
+                    "is_destination": hop == self.reached_hop,
                 }
             )
         return result
@@ -2589,16 +2616,16 @@ def evaluate_composite_policy(target, origin, session, trace_cls):
         _, svc_res, svc_detail, svc_ms = probe_udp_service(probe_host, target.port, origin, session)
 
     if trace_cls == CLASSIFICATION_REACHED:
-        if transport == "tcp":
+        if svc_res in (SERVICE_NOT_TESTED, SERVICE_EXECUTION_ERROR):
+            verdict = POLICY_TRACE_REACHED_SERVICE_UNCONFIRMED
+            eligible = False
+        elif transport == "tcp":
             if svc_res == SERVICE_TCP_CONNECTED:
                 verdict = POLICY_TRACE_REACHED_TCP_CONNECTED
                 eligible = True
             elif svc_res == SERVICE_TCP_REFUSED:
                 verdict = POLICY_TRACE_REACHED_TCP_REFUSED
                 eligible = False
-            elif svc_res == SERVICE_NOT_TESTED:
-                verdict = POLICY_TRACE_REACHED_TCP_CONNECTED
-                eligible = True
             else:
                 verdict = POLICY_TRACE_REACHED_TCP_TIMEOUT
                 eligible = False
@@ -2763,7 +2790,9 @@ def run_trace(target, origin=None, ssh_pool=None):
         if trace_cls == CLASSIFICATION_REACHED:
             pv = composite.get("policy_verdict", POLICY_NOT_APPLICABLE)
             svc_res = composite.get("service_result", SERVICE_NOT_TESTED)
-            if pv == POLICY_TRACE_REACHED_UDP_NO_RESPONSE or svc_res == SERVICE_UDP_NO_RESPONSE:
+            if pv == POLICY_TRACE_REACHED_SERVICE_UNCONFIRMED:
+                summary = f"{summary} | verificacao do servico na porta {target.port} inconclusiva ({svc_res})"
+            elif pv == POLICY_TRACE_REACHED_UDP_NO_RESPONSE or svc_res == SERVICE_UDP_NO_RESPONSE:
                 ok = False
                 global_cls = CLASSIFICATION_UNCONFIRMED
                 summary = (
@@ -4460,7 +4489,15 @@ def run_preflight(
                     row=row_number,
                 )
 
-    targets, origins = load_template(template_path, expand_dns=expand_dns)
+    try:
+        targets, origins = load_template(template_path, expand_dns=expand_dns)
+    except (KeyError, ValueError, zipfile.BadZipFile) as exc:
+        report.add(
+            PREFLIGHT_ERROR,
+            "TEMPLATE_TABLE_ERROR",
+            f"Falha ao interpretar as tabelas da planilha '{template_path}': {exc}",
+        )
+        return report, [], {}
 
     if not targets:
         report.add(
@@ -4737,7 +4774,15 @@ def load_baseline(baseline_path):
 def _confirmed_hop_sequence(hops):
     seq = []
     for h in hops or ():
-        if isinstance(h, dict) and not h.get("is_timeout") and h.get("ip"):
+        if not isinstance(h, dict) or h.get("is_timeout"):
+            continue
+        ips = h.get("ips")
+        if isinstance(ips, (list, tuple)):
+            seq.extend(
+                f"{h.get('hop')}:{ip}"
+                for ip in sorted(set(filter(None, ips)))
+            )
+        elif h.get("ip"):
             seq.append(f"{h.get('hop')}:{h.get('ip')}")
     return seq
 
@@ -5357,8 +5402,9 @@ def save_html_report(
         if r.hops:
             hop_lines = []
             for h in r.hops:
+                addresses = ", ".join(h.get("ips") or []) or h.get("ip") or "*"
                 hop_lines.append(
-                    f"<tr><td>{h.get('hop')}</td><td><code>{esc(str(h.get('ip') or '*'))}</code></td>"
+                    f"<tr><td>{esc(str(h.get('hop')))}</td><td><code>{esc(addresses)}</code></td>"
                     f"<td>{esc(str(h.get('rtt_ms') if h.get('rtt_ms') is not None else '-'))}</td>"
                     f"<td>{esc(str(h.get('annotation') or '-'))}</td>"
                     f"<td>{'SIM' if h.get('is_destination') else 'NAO'}</td></tr>"
@@ -5990,8 +6036,8 @@ def run_cli(argv=None):
 
         if args.workers < 1:
             raise ValueError("--workers deve ser >= 1")
-        if args.timeout <= 0 or args.trace_timeout <= 0:
-            raise ValueError("--timeout e --trace-timeout devem ser > 0")
+        if not all(math.isfinite(value) and value > 0 for value in (args.timeout, args.trace_timeout)):
+            raise ValueError("--timeout e --trace-timeout devem ser finitos e > 0")
         if args.retries < 0:
             raise ValueError("--retries deve ser >= 0")
 
