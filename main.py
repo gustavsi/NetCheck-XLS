@@ -48,11 +48,6 @@ except ImportError:
     paramiko = None
 
 try:
-    import telnetlib
-except ImportError:
-    telnetlib = None
-
-try:
     import tftpy
 except ImportError:
     tftpy = None
@@ -1191,10 +1186,9 @@ def parse_port(value, default=None):
     text = normalize_text(value)
     if not text:
         return default
-    try:
-        return int(float(text))
-    except ValueError:
+    if not re.fullmatch(r"\d+", text):
         return default
+    return int(text)
 
 
 PORT_TOKEN_RE = re.compile(r"^(?:(tcp|udp)/)?(\d{1,5})(?:/(tcp|udp))?$", re.IGNORECASE)
@@ -1657,18 +1651,21 @@ def test_udp(host, port, timeout=TIMEOUT_SECONDS):
     """
     if port is None:
         return False, "UDP precisa de uma porta"
-    family = socket.AF_INET6 if (valid_ip(host) and ipaddress.ip_address(valid_ip(host)).version == 6) else socket.AF_INET
+    family = socket.AF_INET6 if ip_family(host) == 6 else socket.AF_INET
+    sockaddr = (host, port)
     try:
         infos = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_DGRAM)
         if infos:
-            family = infos[0][0]
+            family, socktype, proto, _, sockaddr = infos[0]
+        else:
+            socktype, proto = socket.SOCK_DGRAM, 0
     except OSError:
-        pass
-    with socket.socket(family, socket.SOCK_DGRAM) as sock:
+        socktype, proto = socket.SOCK_DGRAM, 0
+    with socket.socket(family, socktype, proto) as sock:
         sock.settimeout(timeout)
-        sock.connect((host, port))
-        sock.send(b"connectivity-test")
         try:
+            sock.connect(sockaddr)
+            sock.send(b"connectivity-test")
             data = sock.recv(1024)
             return True, f"UDP_RESPONDED: UDP recebeu resposta ({len(data)} bytes)"
         except socket.timeout:
@@ -1732,17 +1729,19 @@ def test_http(host, port=None, timeout=TIMEOUT_SECONDS, use_tls=False):
 def test_ssh(host, port=None, timeout=TIMEOUT_SECONDS):
     port = port or DEFAULT_PORTS["ssh"]
     if paramiko:
-        sock = socket.create_connection((host, port), timeout=timeout)
+        sock = None
+        transport = None
         try:
+            sock = socket.create_connection((host, port), timeout=timeout)
             transport = paramiko.Transport(sock)
             transport.start_client(timeout=timeout)
             banner = transport.remote_version
             return True, f"SSH respondeu: {banner}"
         finally:
-            try:
+            if transport is not None:
                 transport.close()
-            except Exception:
-                pass
+            elif sock is not None:
+                sock.close()
     with socket.create_connection((host, port), timeout=timeout) as sock:
         sock.settimeout(timeout)
         banner = sock.recv(128).decode(errors="replace").strip()
@@ -1751,11 +1750,21 @@ def test_ssh(host, port=None, timeout=TIMEOUT_SECONDS):
 
 def test_telnet(host, port=None, timeout=TIMEOUT_SECONDS):
     port = port or DEFAULT_PORTS["telnet"]
-    if telnetlib:
-        conn = telnetlib.Telnet(host, port, timeout)
-        conn.close()
+    ok, detail = test_tcp(host, port, timeout)
+    if ok:
         return True, f"Telnet conectado na porta {port}"
-    return test_tcp(host, port, timeout)
+    return ok, detail
+
+
+def _open_udp_socket(host, port, timeout):
+    """Abre um socket UDP para o primeiro endpoint IPv4/IPv6 resolvido."""
+    infos = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_DGRAM)
+    if not infos:
+        raise OSError(f"Nenhum endpoint UDP encontrado para {host}")
+    family, socktype, proto, _, sockaddr = infos[0]
+    sock = socket.socket(family, socktype, proto)
+    sock.settimeout(timeout)
+    return sock, sockaddr
 
 
 def test_ftp(host, port=None, timeout=TIMEOUT_SECONDS):
@@ -1786,9 +1795,9 @@ def test_dns(host, port=None, timeout=TIMEOUT_SECONDS):
         b"\xaa\xaa\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00"
         b"\x06google\x03com\x00\x00\x01\x00\x01"
     )
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        sock.settimeout(timeout)
-        sock.sendto(query, (host, port))
+    sock, sockaddr = _open_udp_socket(host, port, timeout)
+    with sock:
+        sock.sendto(query, sockaddr)
         data, _ = sock.recvfrom(512)
         return len(data) > 12, f"DNS respondeu {len(data)} bytes"
 
@@ -1800,9 +1809,9 @@ def test_ntp(host, port=None, timeout=TIMEOUT_SECONDS):
         return True, f"NTP offset {response.offset:.3f}s"
 
     packet = b"\x1b" + 47 * b"\0"
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        sock.settimeout(timeout)
-        sock.sendto(packet, (host, port))
+    sock, sockaddr = _open_udp_socket(host, port, timeout)
+    with sock:
+        sock.sendto(packet, sockaddr)
         data, _ = sock.recvfrom(48)
         if len(data) < 48:
             return False, "resposta NTP incompleta"
@@ -1940,7 +1949,13 @@ class TraceAnalyzer:
                 {
                     "hop": hop,
                     "ips": ips,
+                    # Campos legados mantidos para o relatorio HTML e consumidores
+                    # que esperam um unico IP por hop.
+                    "ip": ips[-1] if ips else None,
                     "replied": bool(ips),
+                    "rtt_ms": None,
+                    "annotation": self.reached_annotation if hop == self.reached_hop else None,
+                    "is_destination": hop == self.reached_hop,
                 }
             )
         return result
@@ -4467,7 +4482,15 @@ def run_preflight(
                     row=row_number,
                 )
 
-    targets, origins = load_template(template_path, expand_dns=expand_dns)
+    try:
+        targets, origins = load_template(template_path, expand_dns=expand_dns)
+    except (KeyError, ValueError, zipfile.BadZipFile) as exc:
+        report.add(
+            PREFLIGHT_ERROR,
+            "TEMPLATE_TABLE_ERROR",
+            f"Falha ao interpretar as tabelas da planilha '{template_path}': {exc}",
+        )
+        return report, [], {}
 
     if not targets:
         report.add(
@@ -4744,7 +4767,16 @@ def load_baseline(baseline_path):
 def _confirmed_hop_sequence(hops):
     seq = []
     for h in hops or ():
-        if isinstance(h, dict) and not h.get("is_timeout") and h.get("ip"):
+        if not isinstance(h, dict) or h.get("is_timeout"):
+            continue
+        ips = h.get("ips")
+        if isinstance(ips, (list, tuple)):
+            seq.extend(
+                f"{h.get('hop')}:{ip}"
+                for ip in ips
+                if ip
+            )
+        elif h.get("ip"):
             seq.append(f"{h.get('hop')}:{h.get('ip')}")
     return seq
 
