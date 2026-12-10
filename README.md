@@ -23,7 +23,7 @@ sudo setcap cap_net_raw+ep "$(readlink -f $(command -v traceroute))"
 # Execução completa (preflight + testes + pacote de relatórios):
 python3 main.py run --template Template_IP.xlsx --output-dir ./netcheck-results
 
-# Apenas validação da planilha e preflight local (sem conexões de rede):
+# Valida a planilha e o ambiente local. Nomes de destino podem gerar consultas DNS.
 python3 main.py preflight --template Template_IP.xlsx --output-dir ./netcheck-results
 
 # Rodar suíte de testes automatizados:
@@ -88,6 +88,7 @@ O loader também reconhece `IP de SSH` e `SSH IP` como aliases da coluna de aces
 * **Validação Hop a Hop + Probe de Serviço**: Nunca confia apenas no exit code do `traceroute`/`tracepath`. Separa `trace_classification` (rota) de `service_result` (porta) e `classification` (resultado global).
 * **Semântica Conservadora (TCP Refused e UDP)**:
   * `Status: OK` (`ok=True`) exige rota `REACHED` **e** confirmação do serviço (`TCP_CONNECTED` ou `UDP_RESPONDED`).
+  * Se a rota chegar e a verificação da porta não puder ser executada ou concluída, o relatório registra `TRACE_REACHED_SERVICE_UNCONFIRMED`. O campo `service_result` distingue `NOT_TESTED` de `EXECUTION_ERROR`.
   * **UDP sem resposta (`UDP_NO_RESPONSE`)**: Mantém `trace_classification=REACHED` e `policy_verdict=TRACE_REACHED_UDP_NO_RESPONSE`, mas resulta em `ok=False`, `Status=FALHA`, `classification=UNCONFIRMED` e exit code `1`.
   * **Porta recusada (`TRACE_REACHED_TCP_REFUSED` / `UDP_REFUSED`)**: Mantém `trace_classification=REACHED` e `diagnosis_code=DESTINATION_REACHED_SERVICE_REFUSING`, mas resulta em `ok=False`, `Status=FALHA`, `classification=UNCONFIRMED`, `firewall_request_eligible=False` e exit code `1`.
 * **Zero Escrita Remota e SSH Seguro**:
