@@ -1651,10 +1651,11 @@ def test_udp(host, port, timeout=TIMEOUT_SECONDS):
     """
     if port is None:
         return False, "UDP precisa de uma porta"
-    family = socket.AF_INET6 if ip_family(host) == 6 else socket.AF_INET
-    sockaddr = (host, port)
+    clean_host = valid_ip(host) or host
+    family = socket.AF_INET6 if ip_family(clean_host) == 6 else socket.AF_INET
+    sockaddr = (clean_host, port)
     try:
-        infos = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_DGRAM)
+        infos = socket.getaddrinfo(clean_host, port, socket.AF_UNSPEC, socket.SOCK_DGRAM)
         if infos:
             family, socktype, proto, _, sockaddr = infos[0]
         else:
@@ -1758,9 +1759,10 @@ def test_telnet(host, port=None, timeout=TIMEOUT_SECONDS):
 
 def _open_udp_socket(host, port, timeout):
     """Abre um socket UDP para o primeiro endpoint IPv4/IPv6 resolvido."""
-    infos = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_DGRAM)
+    clean_host = valid_ip(host) or host
+    infos = socket.getaddrinfo(clean_host, port, socket.AF_UNSPEC, socket.SOCK_DGRAM)
     if not infos:
-        raise OSError(f"Nenhum endpoint UDP encontrado para {host}")
+        raise OSError(f"Nenhum endpoint UDP encontrado para {clean_host}")
     family, socktype, proto, _, sockaddr = infos[0]
     sock = socket.socket(family, socktype, proto)
     sock.settimeout(timeout)
